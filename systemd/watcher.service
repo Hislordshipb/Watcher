@@ -1,0 +1,14 @@
+[Unit]
+Description=watcher (checks the bots, one edited status post on Telegram)
+After=network-online.target postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/watcher/watcher.py
+EnvironmentFile=/etc/watcher/watch.env
+Nice=10
+TimeoutStartSec=300
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/watcher
