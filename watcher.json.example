@@ -1,0 +1,98 @@
+{
+ "title": "Bots",
+ "interval_minutes": 5,
+ "fails_needed": 2,
+ "db_slow_s": 5,
+ "conn_pct": 80,
+ "refresh_minutes": 60,
+ "max_pushes_per_hour": 6,
+ "conns_from": "main",
+ "bots": [
+  {
+   "name": "btess",
+   "unit": "mfinder@btess",
+   "env": "/root/btess/btess.env",
+   "stale_hours": 96
+  },
+  {
+   "name": "tess",
+   "unit": "mfinder@tess",
+   "env": "/root/tess/tess.env",
+   "stale_hours": 18
+  },
+  {
+   "name": "hmovies",
+   "unit": "mfinder@hmovies",
+   "env": "/root/hmovies/hmovies.env",
+   "stale_hours": 18
+  },
+  {
+   "name": "hseries",
+   "unit": "mfinder@hseries",
+   "env": "/root/hseries/hseries.env",
+   "stale_hours": 18
+  },
+  {
+   "name": "jason",
+   "unit": "mfinder@jason",
+   "env": "/root/jason/jason.env",
+   "stale_hours": 18
+  },
+  {
+   "name": "jasonS",
+   "unit": "mfinder@jasonS",
+   "env": "/root/jasonS/jasonS.env",
+   "stale_hours": 18
+  },
+  {
+   "name": "joey",
+   "unit": "mfinder@joey",
+   "env": "/root/joey/joey.env",
+   "stale_hours": 18
+  },
+  {
+   "name": "kevin",
+   "unit": "mfinder@kevin",
+   "env": "/root/kevin/kevin.env",
+   "stale_hours": 18
+  },
+  {
+   "name": "vin",
+   "unit": "mfinder@vin",
+   "env": "/root/vin/vin.env",
+   "stale_hours": 18
+  },
+  {
+   "name": "zendaya",
+   "unit": "mfinder@zendaya",
+   "env": "/root/zendaya/zendaya.env",
+   "stale_hours": 96
+  },
+  {
+   "name": "zendayax",
+   "unit": "mfinder@zendayax",
+   "env": "/root/zendayax/zendayax.env",
+   "stale_hours": 96
+  },
+  {
+   "name": "main",
+   "unit": "mfinder@main",
+   "env": "/root/main/main.env",
+   "stale_hours": 18
+  },
+  {
+   "name": "asearch1",
+   "unit": "asearch1",
+   "env": "/etc/mfinder/asearch1.env",
+   "stale_hours": 168,
+   "section": "adult"
+  },
+  {
+   "name": "asearch2",
+   "unit": "asearch2",
+   "env": "/etc/mfinder/asearch2.env",
+   "stale_hours": 168,
+   "section": "adult"
+  }
+ ]
+}
