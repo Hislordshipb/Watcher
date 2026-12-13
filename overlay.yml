@@ -1,0 +1,88 @@
+name: Overlay zip
+
+# Upload a zip to the repo root (GitHub: Add file > Upload files), then
+# Actions tab > "Overlay zip" > Run workflow.
+# The files inside the zip are copied over the repo (same name = replaced,
+# new = added, anything not in the zip is left alone), the zip is deleted,
+# and the result is committed to the branch you ran it on.
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: "Zip to overlay (empty = the only .zip in the repo root)"
+        required: false
+        default: ""
+      delete_zip:
+        description: "Delete the zip from the repo afterwards"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency: overlay-zip
+
+jobs:
+  overlay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Overlay the zip
+        env:
+          ZIP_IN: ${{ inputs.zip_path }}
+          DELETE_ZIP: ${{ inputs.delete_zip }}
+        run: |
+          set -euo pipefail
+          SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+          # 1. find the zip
+          if [ -n "$ZIP_IN" ]; then
+            ZIP="$ZIP_IN"
+          else
+            mapfile -t FOUND < <(find . -maxdepth 1 -type f -iname '*.zip' | sed 's#^\./##')
+            [ "${#FOUND[@]}" -eq 1 ] || { echo "::error::need exactly one .zip in the repo root, found ${#FOUND[@]}"; exit 1; }
+            ZIP="${FOUND[0]}"
+          fi
+          [ -f "$ZIP" ] || { echo "::error::zip not found: $ZIP"; exit 1; }
+          echo "Zip: $ZIP"
+
+          # 2. refuse unsafe paths, then unpack
+          if unzip -Z1 "$ZIP" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+            echo "::error::zip has absolute or .. paths, refusing"; exit 1
+          fi
+          TMP="$(mktemp -d)"
+          unzip -q "$ZIP" -d "$TMP"
+          rm -rf "$TMP/__MACOSX"
+
+          # 3. if everything sits in one top folder (watcher/), step inside it
+          SRC="$TMP"
+          if [ "$(find "$TMP" -mindepth 1 -maxdepth 1 | wc -l)" -eq 1 ] && [ -d "$(find "$TMP" -mindepth 1 -maxdepth 1)" ]; then
+            SRC="$(find "$TMP" -mindepth 1 -maxdepth 1)"
+          fi
+
+          # 4. overlay (never deletes anything; never touches .git, .github or secrets)
+          tar -C "$SRC" \
+            --exclude='.git' --exclude='.github' \
+            --exclude='watch.env' --exclude='watcher.json' --exclude='state.json' \
+            --exclude='__pycache__' --exclude='*.pyc' --exclude='*.zip' \
+            -cf - . | tar -xf -
+
+          # old clone had a folder called test/, the zip has tests/: drop the old one
+          if [ -d "$SRC/tests" ] && [ -d test ]; then git rm -rq test; fi
+
+          if [ "$DELETE_ZIP" = "true" ]; then git rm -q --ignore-unmatch "$ZIP"; rm -f "$ZIP"; fi
+
+          # 5. commit and push if anything changed
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Nothing changed: the repo already matches the zip." | tee -a "$SUMMARY"
+            exit 0
+          fi
+          { echo "### Overlay of \`$ZIP\`"; echo '```'; git diff --cached --stat; echo '```'; } >> "$SUMMARY"
+          git diff --cached --stat
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "Overlay $(basename "$ZIP")"
+          git push
