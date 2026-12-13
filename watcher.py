@@ -2,17 +2,19 @@
 """watcher: read-only checks of bots.
 One pinned board post (edited in place) lists every bot: a tick if up, a cross and a reason if down.
 One short push message only when a bot stays down; it is edited to "back" when the bot recovers."""
-import hashlib, json, os, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+import hashlib, html, json, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime
 
+VERSION = "1.1"
 H = 3600
 CONF = os.environ.get("WATCH_CONF", "/etc/watcher/watcher.json")
 STATE = os.environ.get("WATCH_STATE", "/var/lib/watcher/state.json")
 ENVFILE = os.environ.get("WATCH_ENV", "/etc/watcher/watch.env")
 TOKEN, CHAT = os.environ.get("ALERT_TOKEN", ""), os.environ.get("ALERT_CHAT", "")
 FRESH_SQL = ("select coalesce(extract(epoch from (now() at time zone 'utc') - max(indexed_at))::bigint, 0) from files")
-DEFAULTS = {"title": "Bots", "interval_minutes": 5, "fails_needed": 2, "db_slow_s": 5.0, "conn_pct": 80,
-            "refresh_minutes": 60, "max_pushes_per_hour": 6, "freshness_sql": FRESH_SQL, "conns_from": "", "bots": []}
+DEFAULTS = {"title": "Bots", "main_section": "BOTS", "style": "table", "interval_minutes": 5, "fails_needed": 2,
+            "db_slow_s": 5.0, "conn_pct": 80, "max_pushes_per_hour": 6, "freshness_sql": FRESH_SQL,
+            "conns_from": "", "bots": []}
 
 
 # ---------- config ----------
@@ -127,7 +129,7 @@ def tg(method, **p):
 
 # ---------- checks ----------
 def run_checks(cfg):
-    res, info = [], {}
+    res, info = [], {"ages": {}}
     for b in cfg["bots"]:
         n = b["name"]
         act, sub, nr = unit_state(b["unit"])
@@ -146,6 +148,7 @@ def run_checks(cfg):
             ok2, out2, _ = psql(url, b["freshness_sql"] or cfg["freshness_sql"])
             if ok2 and out2.isdigit():
                 age, lim = int(out2) / H, b["stale_hours"]
+                info["ages"][n] = int(out2)
                 res.append((f"{n}:fresh", age <= lim, f"no new files for {age:.0f} h (limit {lim} h)", None))
             else:
                 res.append((f"{n}:fresh", False, "cannot read the files table", None))
@@ -156,7 +159,7 @@ def run_checks(cfg):
         ok, out, _ = psql(url, "select count(*) || ' ' || current_setting('max_connections') from pg_stat_activity")
         try:
             used, mx = map(int, out.split())
-            info["pg_text"] = f"{used} of {mx} connections"
+            info["pg"] = [used, mx]
             res.append(("pg:conns", used * 100 < cfg["conn_pct"] * mx, f"Postgres: {used} of {mx} connections in use", None))
         except ValueError:
             pass
@@ -184,9 +187,27 @@ def evaluate(cfg, results, st, ts):
 
 
 # ---------- text ----------
+def esc(t):
+    return html.escape(str(t), quote=False)
+
+
+def plain(t):
+    return html.unescape(re.sub(r"<[^>]+>", "", t))
+
+
 def fmt_since(ts, now):
     d = datetime.fromtimestamp(ts)
     return f"{d:%H:%M}" if (now - d).total_seconds() < 20 * H else f"{d:%d %b %H:%M}"
+
+
+def fmt_age(sec):
+    if sec is None:
+        return ""
+    if sec < 90 * 60:
+        return "now" if sec < 90 else f"{round(sec / 60)} m"
+    if sec < 48 * H:
+        return f"{round(sec / H)} h"
+    return f"{round(sec / 86400)} d"
 
 
 def reason_text(key, c, now):
@@ -212,28 +233,45 @@ def state_view(cfg, st, now):
         if r:
             down[b["name"]] = r
     pg = None
-    if st.get("pg_text"):
-        pg = (not st["checks"].get("pg:conns", {}).get("alerted"), st["pg_text"])
-    return down, pg
+    if st.get("pg"):
+        pg = (not st["checks"].get("pg:conns", {}).get("alerted"), st["pg"][0], st["pg"][1])
+    return down, pg, st.get("ages", {})
 
 
-def board_parts(cfg, down, pg, now):
-    n = len(cfg["bots"]); bad = sum(1 for b in cfg["bots"] if down.get(b["name"]))
-    head = f"{cfg['title']}: {n - bad} of {n} up"
-    stamp = f"Updated {now:%d %b %H:%M} (server time) · checked every {cfg['interval_minutes']} min"
-    lines, sec = [""], ""
-    for b in cfg["bots"]:
-        if b["section"] != sec:
-            sec = b["section"]
-            lines += ["", f"— {sec} —"] if sec else [""]
-        r = down.get(b["name"])
-        if r:
-            lines += [f"❌ {b['label']}", "    " + " · ".join(r)]
+def render_board(cfg, down, pg, ages, now, style=None):
+    """The pinned board as Telegram HTML. Down bots first, then the sections with an aligned list."""
+    style = style or cfg["style"]
+    bots = cfg["bots"]; n = len(bots); bad = sum(1 for b in bots if down.get(b["name"]))
+    head = "🟢 All systems up" if not bad else "🔴 " + (f"{bad} bot needs attention" if bad == 1 else f"{bad} bots need attention")
+    stamp = f'{n - bad} of {n} up · checked <tg-time unix="{int(now.timestamp())}" format="r">{now:%H:%M}</tg-time>'
+    bar = "".join("▱" if down.get(b["name"]) else "▰" for b in bots)
+    out = [f"<b>{esc(head)}</b>", stamp, f"<code>{bar}</code>"]
+    if bad:
+        out += ["", "<b>NEEDS ATTENTION</b>"]
+        for b in bots:
+            if down.get(b["name"]):
+                out += [f"🔴 <b>{esc(b['label'])}</b>", f"<blockquote>{esc(' · '.join(down[b['name']]))}</blockquote>"]
+    secs = []
+    for b in bots:
+        title = (b["section"] or cfg["main_section"]).upper()
+        if not secs or secs[-1][0] != title:
+            secs.append((title, []))
+        secs[-1][1].append(b)
+    w = max(len(b["label"]) for b in bots)
+    for title, members in secs:
+        ok = [b for b in members if not down.get(b["name"])]
+        if not ok:
+            continue
+        out += ["", f"<b>{esc(title)} · {len(ok)} OK</b>"]
+        if style == "list":
+            out += [f"🟢 <b>{esc(b['label'])}</b>  <i>{esc(fmt_age(ages.get(b['name'])))}</i>".rstrip() for b in ok]
         else:
-            lines.append(f"✅ {b['label']}")
+            rows = [f"🟢 {esc(b['label'].ljust(w))} {fmt_age(ages.get(b['name'])).rjust(4)}".rstrip() for b in ok]
+            out.append("<pre>" + "\n".join(rows) + "</pre>")
     if pg:
-        lines += ["", ("✅ " if pg[0] else "❌ ") + "Postgres: " + pg[1]]
-    return head, stamp, "\n".join(lines)
+        filled = max(0, min(10, round(10 * pg[1] / pg[2]))) if pg[2] else 0
+        out += ["", f"{'🟢' if pg[0] else '🔴'} <b>POSTGRES</b> <code>{pg[1]} of {pg[2]}</code> <code>{'▰' * filled}{'▱' * (10 - filled)}</code>"]
+    return "\n".join(out)
 
 
 def push_text(cfg, st, p, now):
@@ -243,23 +281,32 @@ def push_text(cfg, st, p, now):
     names = lambda ks: ", ".join(dict.fromkeys(label_of(cfg, k) for k in ks))
     hm = f"{now:%H:%M}"
     if not still:
-        return f"✅ {names(back)}: back at {hm}"
+        return f"✅ <b>{esc(names(back))}</b>: back at {hm}"
     if len(still) == 1 and not back:
-        return f"❌ {label_of(cfg, still[0])}: {reason_text(still[0], ck[still[0]], now)}"
-    out = [f"❌ {len(still)} problems:"] + [f"• {label_of(cfg, k)}: {reason_text(k, ck[k], now)}" for k in still]
+        return f"🔴 <b>{esc(label_of(cfg, still[0]))}</b>: {esc(reason_text(still[0], ck[still[0]], now))}"
+    out = [f"🔴 <b>{len(still)} problems</b>"] + [f"• <b>{esc(label_of(cfg, k))}</b>: {esc(reason_text(k, ck[k], now))}" for k in still]
     if back:
-        out.append(f"✅ back at {hm}: {names(back)}")
+        out.append(f"✅ back at {hm}: {esc(names(back))}")
     return "\n".join(out)
 
 
 # ---------- telegram actions ----------
+def say(method, text, **p):
+    """sendMessage / editMessageText as HTML; if Telegram rejects the markup, retry once as plain text."""
+    ok, res = tg(method, text=text, parse_mode="HTML", **p)
+    if not ok and "parse entities" in str(res):
+        print("Telegram rejected the HTML, sending plain text:", res)
+        ok, res = tg(method, text=plain(text), **p)
+    return ok, res
+
+
 def gone(res):
     s = str(res)
     return "not found" in s or "can't be edited" in s
 
 
 def send_board(st, text, h, ts, pin=True):
-    ok, res = tg("sendMessage", chat_id=CHAT, text=text, disable_notification="true")
+    ok, res = say("sendMessage", text, chat_id=CHAT, disable_notification="true")
     if not ok:
         print("board send failed:", res)
         return False
@@ -271,15 +318,14 @@ def send_board(st, text, h, ts, pin=True):
 
 
 def update_board(cfg, st, now, ts, force_new=False):
-    down, pg = state_view(cfg, st, now)
-    head, stamp, body = board_parts(cfg, down, pg, now)
-    text = f"{head}\n{stamp}\n{body}"
-    h = hashlib.sha1((head + body).encode()).hexdigest()
+    down, pg, ages = state_view(cfg, st, now)
+    text = render_board(cfg, down, pg, ages, now)
+    h = hashlib.sha1(text.encode()).hexdigest()
     b = st.setdefault("board", {})
     if force_new or not b.get("id"):
         return send_board(st, text, h, ts)
-    if h != b.get("hash") or ts - b.get("ts", 0) >= cfg["refresh_minutes"] * 60:
-        ok, res = tg("editMessageText", chat_id=CHAT, message_id=b["id"], text=text)
+    if h != b.get("hash"):          # the "checked ... ago" stamp changes on every run, so the board is edited each run (silent)
+        ok, res = say("editMessageText", text, chat_id=CHAT, message_id=b["id"])
         if ok or "not modified" in str(res):
             b.update(hash=h, ts=ts)
         elif gone(res):
@@ -297,7 +343,7 @@ def handle_pushes(cfg, st, new, ts, now):
                 p["keys"] = [k for k in p["keys"] if k not in new]
         p = {"keys": list(new), "t": ts, "closed": False, "id": None, "text": ""}
         text = push_text(cfg, st, p, now)
-        ok, res = tg("sendMessage", chat_id=CHAT, text=text)
+        ok, res = say("sendMessage", text, chat_id=CHAT)
         if ok:
             p["id"], p["text"] = res["message_id"], text
             pushes.append(p)
@@ -314,7 +360,7 @@ def handle_pushes(cfg, st, new, ts, now):
         text = push_text(cfg, st, p, now)
         done = True
         if text != p["text"]:
-            ok, res = tg("editMessageText", chat_id=CHAT, message_id=p["id"], text=text)
+            ok, res = say("editMessageText", text, chat_id=CHAT, message_id=p["id"])
             if ok or "not modified" in str(res):
                 p["text"] = text
             elif gone(res):
@@ -330,8 +376,9 @@ def handle_pushes(cfg, st, new, ts, now):
 def run_once(cfg, st, now):
     ts = now.timestamp()
     results, info = run_checks(cfg)
-    if "pg_text" in info:
-        st["pg_text"] = info["pg_text"]
+    if "pg" in info:
+        st["pg"] = info["pg"]
+    st.setdefault("ages", {}).update(info["ages"])
     new, rec = evaluate(cfg, results, st, ts)
     handle_pushes(cfg, st, new, ts, now)
     update_board(cfg, st, now, ts)
@@ -358,37 +405,55 @@ def save(st):
     os.replace(tmp, STATE)
 
 
-def dry_run(cfg, now):
+def raw_view(cfg, now):
     results, info = run_checks(cfg)
     down = {}
     for key, ok, reason, nr in results:
         if not ok and key != "pg:conns":
             down.setdefault(key.split(":")[0], []).append(reason)
     pgbad = any(k == "pg:conns" and not ok for k, ok, _, _ in results)
-    pg = (not pgbad, info["pg_text"]) if "pg_text" in info else None
-    head, stamp, body = board_parts(cfg, down, pg, now)
-    print(f"{head}\n{stamp}\n{body}\n\n(dry run: nothing sent, nothing saved; a cross here is the raw state, the real run waits {cfg['fails_needed']} runs)")
+    pg = (not pgbad, info["pg"][0], info["pg"][1]) if "pg" in info else None
+    return down, pg, info["ages"]
+
+
+def dry_run(cfg, now):
+    down, pg, ages = raw_view(cfg, now)
+    print(plain(render_board(cfg, down, pg, ages, now)))
+    print(f"\n(dry run, watcher {VERSION}: nothing sent, nothing saved; a cross here is the raw state, the real run waits {cfg['fails_needed']} runs)")
+
+
+def preview(cfg, now):
+    """Sends two preview messages (table style and list style) from the real state, so the owner can pick a look."""
+    down, pg, ages = raw_view(cfg, now)
+    for style in ("table", "list"):
+        ok, res = say("sendMessage", f"<b>PREVIEW, style: {style}</b> (delete me)\n\n" + render_board(cfg, down, pg, ages, now, style), chat_id=CHAT, disable_notification="true")
+        print(f"preview {style}: " + ("sent" if ok else f"FAILED: {res}"))
+    return 0
 
 
 def drill(cfg, st, now):
-    ts = now.timestamp()
     def step(name, r):
         print(("ok    " if r[0] else "FAIL  ") + name + ("" if r[0] else f": {r[1]}"))
         return r[0]
     b = st.get("board", {})
     if not b.get("id"):
         print("no board yet: run --init first"); return 1
-    down, pg = state_view(cfg, st, now)
-    head, stamp, body = board_parts(cfg, down, pg, now)
-    text = f"{head}\n{stamp}\n{body}"
-    good = step("edit the board (adds a DRILL line)", tg("editMessageText", chat_id=CHAT, message_id=b["id"], text=text + "\n\nDRILL: fake problem line, ignore"))
-    ok, res = tg("sendMessage", chat_id=CHAT, text="DRILL ❌ drill-bot: not running (fake), ignore")
+    down, pg, ages = state_view(cfg, st, now)
+    text = render_board(cfg, down, pg, ages, now)
+    good = step("edit the board (adds a DRILL line)", say("editMessageText", text + "\n\nDRILL: fake problem line, ignore", chat_id=CHAT, message_id=b["id"]))
+    ok, res = say("sendMessage", "🔴 <b>DRILL drill-bot</b>: not running (fake), ignore", chat_id=CHAT)
     good &= step("send a push", (ok, res))
     time.sleep(3)
     if ok:
-        good &= step("edit the push to 'back'", tg("editMessageText", chat_id=CHAT, message_id=res["message_id"], text="DRILL ✅ drill-bot: back"))
+        good &= step("edit the push to 'back'", say("editMessageText", "✅ <b>DRILL drill-bot</b>: back", chat_id=CHAT, message_id=res["message_id"]))
         good &= step("delete the push", tg("deleteMessage", chat_id=CHAT, message_id=res["message_id"]))
-    good &= step("restore the board", tg("editMessageText", chat_id=CHAT, message_id=b["id"], text=text))
+    fmt = tg("sendMessage", chat_id=CHAT, parse_mode="HTML", text='DRILL format test: <b>bold</b> <pre>aligned</pre> <blockquote>quote</blockquote> <tg-time unix="%d" format="r">now</tg-time>' % int(now.timestamp()))
+    step("Telegram accepts the new formatting (pre, quote, live relative time)", fmt)
+    if fmt[0]:
+        tg("deleteMessage", chat_id=CHAT, message_id=fmt[1]["message_id"])
+    else:
+        print("      (the watcher will fall back to plain text on its own)")
+    good &= step("restore the board", say("editMessageText", text, chat_id=CHAT, message_id=b["id"]))
     print("DRILL PASSED" if good else "DRILL FAILED: do not switch on, send me the lines above")
     return 0 if good else 1
 
@@ -396,6 +461,8 @@ def drill(cfg, st, now):
 def main(argv=None):
     argv = sys.argv if argv is None else argv
     load_envfile()
+    if "--version" in argv:
+        print(VERSION); return 0
     if "--hello" in argv:
         ok, res = tg("sendMessage", chat_id=CHAT, text="✅ watcher: test message")
         print("sent" if ok else f"send FAILED: {res}")
@@ -404,13 +471,15 @@ def main(argv=None):
     now = datetime.now()
     if "--dry-run" in argv:
         dry_run(cfg, now); return 0
+    if "--preview" in argv:
+        return preview(cfg, now)
     st = load()
     if "--drill" in argv:
         return drill(cfg, st, now)
     if "--init" in argv:
-        down, pg = state_view(cfg, st, now)
-        head, stamp, body = board_parts(cfg, down, pg, now)
-        ok = send_board(st, f"{head}\n{stamp}\n{body}", hashlib.sha1((head + body).encode()).hexdigest(), now.timestamp())
+        down, pg, ages = state_view(cfg, st, now)
+        text = render_board(cfg, down, pg, ages, now)
+        ok = send_board(st, text, hashlib.sha1(text.encode()).hexdigest(), now.timestamp())
         save(st); return 0 if ok else 1
     run_once(cfg, st, now)
     save(st)

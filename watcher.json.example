@@ -1,10 +1,11 @@
 {
  "title": "Bots",
+ "main_section": "MOVIE BOTS",
+ "style": "table",
  "interval_minutes": 5,
  "fails_needed": 2,
  "db_slow_s": 5,
  "conn_pct": 80,
- "refresh_minutes": 60,
  "max_pushes_per_hour": 6,
  "conns_from": "main",
  "bots": [

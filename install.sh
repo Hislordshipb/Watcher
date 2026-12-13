@@ -1,5 +1,6 @@
 #!/bin/bash
-# Installs watcher next to v1. Does NOT switch it on and does NOT touch v1.
+# Installs or updates watcher. Safe to re-run: keeps your config and token, takes the timer interval from the config.
+# Does NOT switch anything on and does NOT touch v1.
 set -e
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
 D=$(cd "$(dirname "$0")" && pwd)
@@ -15,10 +16,19 @@ if [ ! -f /etc/watcher/watch.env ]; then
   fi
 fi
 [ -f /etc/watcher/watcher.json ] || { install -m 644 "$D/watcher.json.example" /etc/watcher/watcher.json; echo "config created: /etc/watcher/watcher.json"; }
+python3 - "$D/watcher.json.example" <<'PYEOF'
+import json, sys   # add any NEW setting the owner's config does not have yet; never change existing ones
+ex = json.load(open(sys.argv[1])); p = "/etc/watcher/watcher.json"; c = json.load(open(p))
+add = [k for k in ex if k != "bots" and k not in c and k != "refresh_minutes"]
+for k in add: c[k] = ex[k]
+if add: json.dump(c, open(p, "w"), indent=1); print("config: added", ", ".join(add))
+PYEOF
+I=$(python3 -c "import json; print(int(json.load(open('/etc/watcher/watcher.json')).get('interval_minutes', 5)))") || { echo "bad interval_minutes in /etc/watcher/watcher.json"; exit 1; }
 sed "s#/opt/watcher#$D#g" "$D/systemd/watcher.service" > /etc/systemd/system/watcher.service
-install -m 644 "$D/systemd/watcher.timer" /etc/systemd/system/watcher.timer
+sed "s/^OnUnitActiveSec=.*/OnUnitActiveSec=${I}min/" "$D/systemd/watcher.timer" > /etc/systemd/system/watcher.timer
 systemctl daemon-reload
+systemctl is-enabled --quiet watcher.timer 2>/dev/null && { systemctl restart watcher.timer; echo "timer restarted: every ${I} min"; }
 echo "== dry run (sends nothing, saves nothing)"
 python3 "$D/watcher.py" --dry-run
 echo
-echo "Installed, NOT switched on. Next: python3 $D/watcher.py --init"
+echo "Installed / updated. If watcher.timer is already on it keeps running; a first install is NOT switched on yet (next: python3 $D/watcher.py --init)."
